@@ -10,19 +10,127 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Descargar repositorio
+      - name: Descargar repositorio (con historial para detectar versión más nueva)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Desempaquetar proyecto desde JSON
+      - name: Detectar y desempaquetar la versión más nueva
         run: |
-          SCRIPT=$(ls -1 instalar_f1*.py | sort -r | head -n 1)
-          echo "Ejecutando $SCRIPT ..."
-          python3 "$SCRIPT" f1_app
+          python3 - << 'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+
+          SKIP_DIRS = {".git", ".github", "f1_app", ".gradle"}
+
+          def get_git_timestamp(path):
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", path],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+                  return int(out) if out.isdigit() else 0
+              except Exception:
+                  return 0
+
+          def get_version_tuple(path):
+              name = os.path.basename(path).lower()
+              m = re.search(r"v(\d+(?:\.\d+)*)", name)
+              if m:
+                  return tuple(int(x) for x in m.group(1).split("."))
+              nums = [int(n) for n in re.findall(r"\d+", name)]
+              return tuple(nums) if nums else (0,)
+
+          def is_valid_project_json(path):
+              try:
+                  if os.path.getsize(path) < 200:
+                      return False
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      head = f.read(2048).lstrip()
+                      if not head.startswith("{"):
+                          return False
+                      f.seek(0)
+                      data = json.load(f)
+                  if not isinstance(data, dict):
+                      return False
+                  files = data.get("files", data)
+                  return isinstance(files, dict) and any(
+                      k.endswith("settings.gradle.kts") or k.endswith("build.gradle.kts")
+                      for k in files.keys()
+                  )
+              except Exception:
+                  return False
+
+          def is_valid_project_zip(path):
+              try:
+                  if not zipfile.is_zipfile(path):
+                      return False
+                  with zipfile.ZipFile(path, "r") as zf:
+                      return any(n.endswith("settings.gradle.kts") for n in zf.namelist())
+              except Exception:
+                  return False
+
+          candidates = []
+          all_repo_files = []
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+              for fname in files:
+                  fpath = os.path.normpath(os.path.join(root, fname))
+                  all_repo_files.append(fpath)
+                  if is_valid_project_json(fpath):
+                      candidates.append(("json", fpath))
+                  elif is_valid_project_zip(fpath):
+                      candidates.append(("zip", fpath))
+
+          if not candidates:
+              print("ERROR: No se encontró ningún archivo de proyecto F1 (.json, .txt o .zip) en el repositorio.")
+              print("Archivos encontrados actualmente en el repositorio:")
+              for f in sorted(all_repo_files):
+                  print("  -", f)
+              print("\nAsegúrate de subir 'proyecto_f1_v1.json' (o una versión más nueva) al repositorio.")
+              sys.exit(1)
+
+          candidates.sort(
+              key=lambda item: (get_git_timestamp(item[1]), get_version_tuple(item[1]), item[1]),
+              reverse=True,
+          )
+
+          print("Versiones detectadas (de más nueva a más antigua):")
+          for kind, path in candidates:
+              print(f"  - [{kind.upper()}] {path} (git_ts={get_git_timestamp(path)}, ver={get_version_tuple(path)})")
+
+          kind, selected = candidates[0]
+          print(f"\n>>> Compilando versión más nueva: {selected}")
+
+          dest = "f1_app"
+          os.makedirs(dest, exist_ok=True)
+
+          if kind == "json":
+              with open(selected, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              files_map = data.get("files", data)
+              for rel_path, content in files_map.items():
+                  out_path = os.path.normpath(os.path.join(dest, rel_path))
+                  os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                  with open(out_path, "w", encoding="utf-8") as out:
+                      out.write(content)
+              print(f"OK: {len(files_map)} archivos desempaquetados desde JSON en ./{dest}/")
+          else:
+              with zipfile.ZipFile(selected, "r") as zf:
+                  zf.extractall(dest)
+              print(f"OK: Proyecto descomprimido desde ZIP en ./{dest}/")
+          EOF
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -37,9 +145,13 @@ jobs:
 
       - name: Compilar APK (Debug)
         run: |
-          cd f1_app
+          SETTINGS_PATH=$(find ./f1_app -name "settings.gradle.kts" | head -n 1)
+          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
+          echo "Compilando proyecto Android en: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
           gradle assembleDebug --no-daemon --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/F1-Live-Widget.apk"
+          APK_PATH=$(find . -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/F1-Live-Widget.apk"
 
       - name: Subir APK listo para descargar
         uses: actions/upload-artifact@v4
